@@ -30,6 +30,21 @@
           "state": "active",
           "radius": 14
         }
+      },
+      {
+        "label": "toast",
+        "title": "Copié",
+        "url": "toast.html",
+        "width": 170,
+        "height": 64,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focus": false
       }
     ],
     "security": {

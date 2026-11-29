@@ -3,12 +3,13 @@
 mod platform;
 mod store;
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use store::{Content, ItemView, Store};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -36,6 +37,40 @@ struct AppState {
     /// Dernière fermeture du panneau (pour que le clic sur l'icône de la
     /// barre de menus le ferme au lieu de le rouvrir aussitôt).
     last_hidden: Mutex<Option<Instant>>,
+    /// Option : afficher « Copié » à chaque copie.
+    copy_feedback: AtomicBool,
+    /// Numéro du dernier message « Copié » (pour ne pas cacher un message
+    /// plus récent quand deux copies se suivent).
+    toast_seq: AtomicU64,
+    settings_path: PathBuf,
+}
+
+/// Réglages gardés d'un lancement à l'autre.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    copy_feedback: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { copy_feedback: true }
+    }
+}
+
+fn load_settings(path: &PathBuf) -> Settings {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(app: &AppHandle) {
+    let st = state(app);
+    let settings = Settings { copy_feedback: st.copy_feedback.load(Ordering::SeqCst) };
+    if let Ok(json) = serde_json::to_vec_pretty(&settings) {
+        let _ = std::fs::write(&st.settings_path, json);
+    }
 }
 
 const KEYCHAIN_REFUSED: &str =
@@ -131,6 +166,7 @@ fn start_monitor(app: AppHandle) {
 
             if changed {
                 notify_changed(&app);
+                show_copy_toast(&app);
             }
         }
     });
@@ -239,6 +275,39 @@ mod mac_panel {
                 is_floating_panel: true
             }
         })
+
+        // Message « Copié » : ne prend jamais le clavier.
+        panel!(ToastPanel {
+            config: {
+                can_become_key_window: false,
+                is_floating_panel: true
+            }
+        })
+    }
+
+    /// Message « Copié ». À appeler une fois, sur le fil principal.
+    pub fn init_toast(window: &WebviewWindow) -> tauri::Result<()> {
+        let panel = window.to_panel::<ToastPanel>()?;
+        panel.set_level(PanelLevel::Floating.value());
+        let _ = panel.add_style_mask(StyleMask::empty().nonactivating_panel().into());
+        panel.set_collection_behavior(
+            CollectionBehavior::new()
+                .full_screen_auxiliary()
+                .can_join_all_spaces()
+                .stationary()
+                .ignores_cycle()
+                .into(),
+        );
+        panel.set_hides_on_deactivate(false);
+        Ok(())
+    }
+
+    /// Affiche le message sans prendre le clavier ni activer l'app.
+    /// Sur le fil principal uniquement.
+    pub fn show_toast(app: &AppHandle) {
+        if let Ok(panel) = app.get_webview_panel("toast") {
+            panel.show();
+        }
     }
 
     /// À appeler une fois, sur le fil principal.
@@ -280,6 +349,59 @@ fn present_window(app: &AppHandle, window: &WebviewWindow) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Message « Copié »
+
+/// Durée totale de l'animation (voir toast.css), avec un peu de marge.
+const TOAST_DURATION: Duration = Duration::from_millis(1650);
+
+/// Affiche « Copié » en bas de l'écran où se trouve le pointeur, une
+/// seconde, puis fondu. Sans effet si l'option est décochée.
+fn show_copy_toast(app: &AppHandle) {
+    let st = state(app);
+    if !st.copy_feedback.load(Ordering::SeqCst) {
+        return;
+    }
+    let seq = st.toast_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window("toast") else { return };
+        place_toast(&handle, &window);
+        #[cfg(target_os = "macos")]
+        mac_panel::show_toast(&handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.show();
+        let _ = handle.emit_to("toast", "toast-show", ());
+    });
+
+    let handle = app.clone();
+    thread::spawn(move || {
+        thread::sleep(TOAST_DURATION);
+        // Une copie plus récente a relancé le message : la laisser finir.
+        if state(&handle).toast_seq.load(Ordering::SeqCst) == seq {
+            if let Some(window) = handle.get_webview_window("toast") {
+                let _ = window.hide();
+            }
+        }
+    });
+}
+
+/// En bas au centre de l'écran où se trouve le pointeur.
+fn place_toast(app: &AppHandle, window: &WebviewWindow) {
+    let Ok(size) = window.outer_size() else { return };
+    let monitor = app
+        .cursor_position()
+        .ok()
+        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let (mp, ms) = (monitor.position(), monitor.size());
+    let x = mp.x as f64 + (ms.width as f64 - size.width as f64) / 2.0;
+    let y = mp.y as f64 + ms.height as f64 * 0.84 - size.height as f64 / 2.0;
+    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
 /// Ouvre le panneau (ou le ferme s'il est ouvert). Peut être appelé de
@@ -511,6 +633,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Ouvrir CopieP (⌥V ou ⇧⌘V)", true, None::<&str>)?;
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let autostart = CheckMenuItem::with_id(app, "autostart", "Ouvrir au démarrage du Mac", true, autostart_enabled, None::<&str>)?;
+    let feedback_enabled = state(app).copy_feedback.load(Ordering::SeqCst);
+    let feedback = CheckMenuItem::with_id(app, "feedback", "Afficher « Copié » à chaque copie", true, feedback_enabled, None::<&str>)?;
     let clear = MenuItem::with_id(app, "clear", "Vider l’historique (garder les épinglés)", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quitter CopieP", true, None::<&str>)?;
     let menu = Menu::with_items(
@@ -519,6 +643,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &open,
             &PredefinedMenuItem::separator(app)?,
             &autostart,
+            &feedback,
             &clear,
             &PredefinedMenuItem::separator(app)?,
             &quit,
@@ -527,6 +652,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     let autostart_item = autostart.clone();
+    let feedback_item = feedback.clone();
 
     TrayIconBuilder::with_id("main")
         .icon(icon)
@@ -541,6 +667,15 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let enabled = launcher.is_enabled().unwrap_or(false);
                 let _ = if enabled { launcher.disable() } else { launcher.enable() };
                 let _ = autostart_item.set_checked(launcher.is_enabled().unwrap_or(false));
+            }
+            "feedback" => {
+                let st = state(app);
+                let enabled = !st.copy_feedback.load(Ordering::SeqCst);
+                st.copy_feedback.store(enabled, Ordering::SeqCst);
+                let _ = feedback_item.set_checked(enabled);
+                save_settings(app);
+                // Montrer tout de suite à quoi ça ressemble.
+                show_copy_toast(app);
             }
             "clear" => {
                 state(app).store.lock().unwrap().clear_unpinned();
@@ -614,6 +749,8 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let dir = app.path().app_data_dir().expect("dossier de données introuvable");
+            let settings_path = dir.join("settings.json");
+            let settings = load_settings(&settings_path);
             app.manage(AppState {
                 store: Mutex::new(Store::open(dir)),
                 unlocked: AtomicBool::new(false),
@@ -622,6 +759,9 @@ pub fn run() {
                 ignore_change: AtomicI64::new(i64::MIN),
                 ignore_text: Mutex::new(None),
                 last_hidden: Mutex::new(None),
+                copy_feedback: AtomicBool::new(settings.copy_feedback),
+                toast_seq: AtomicU64::new(0),
+                settings_path,
             });
 
             let handle = app.handle().clone();
@@ -637,6 +777,18 @@ pub fn run() {
                     log::warn!("Panneau macOS indisponible : {e}");
                 }
             }
+            #[cfg(target_os = "macos")]
+            if let Some(window) = handle.get_webview_window("toast") {
+                if let Err(e) = mac_panel::init_toast(&window) {
+                    log::warn!("Message « Copié » indisponible : {e}");
+                }
+            }
+            // Le message ne doit jamais intercepter la souris. (Mac seulement :
+            // sous Linux ce réglage plante sur une fenêtre encore cachée.)
+            #[cfg(target_os = "macos")]
+            if let Some(window) = handle.get_webview_window("toast") {
+                let _ = window.set_ignore_cursor_events(true);
+            }
 
             build_tray(&handle)?;
             start_monitor(handle.clone());
@@ -649,6 +801,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::Focused(false) = event {
                 let app = window.app_handle();
                 let st = state(app);

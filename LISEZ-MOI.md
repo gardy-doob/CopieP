@@ -23,6 +23,8 @@ L'ancienne version basée sur CopyQ (C++/Qt) est gardée dans la branche `copyq-
 - Un élément protégé collé est effacé du presse-papiers au bout de 90 secondes, s'il y est encore.
 - Les mots de passe copiés depuis un gestionnaire de mots de passe (1Password, Bitwarden…)
   ne sont pas enregistrés, comme le veut la convention macOS.
+- **Message « Copié »** (option du menu, clic droit sur l'icône) : à chaque copie, un petit
+  « ✓ Copié » s'affiche une seconde en bas de l'écran puis s'efface en fondu.
 - 200 éléments gardés, plus les épinglés. Texte et images.
 
 ### Raccourcis dans le panneau
